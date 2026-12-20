@@ -154,7 +154,7 @@ public static class TokenMeter
 
 # Kilometerstand und Rekord ueberdauern Neustarts (die Protokolle selbst werden irgendwann geloescht)
 $stateFile = Join-Path $PSScriptRoot 'tacho.state.json'
-$state = @{ Target = -120.0; Record = 0L }
+$state = @{ Target = -120.0; Record = 0L; Exp = 6 }
 $odoBase = 0L; $since = [datetime]::MinValue
 if (Test-Path $stateFile) {
     try {
@@ -184,7 +184,6 @@ $S = 280.0; $C = $S / 2
 $R = 0.76 * $C   # Radius der freien Flaeche im Zifferblatt
 # Skala: gleich breite Abschnitte, dazwischen linear
 $Scale = 0, 10000, 50000, 100000, 500000, 1000000, 2000000, 5000000, 10000000
-$Labels = '0', '10k', '50k', '100k', '500k', '1M', '2M', '5M', '10M'
 
 function Get-Fraction([double]$v) {
     $n = $Scale.Count - 1
@@ -255,6 +254,7 @@ Add-Arc $canvas 0 0.5 $R '#FF3FB950' 3
 Add-Arc $canvas 0.5 0.75 $R '#FFD29922' 3
 Add-Arc $canvas 0.75 1 $R '#FFF85149' 3
 
+$tickLabels = @()
 $n = $Scale.Count - 1
 for ($i = 0; $i -le $n * 2; $i++) {
     $major = $i % 2 -eq 0
@@ -266,11 +266,21 @@ for ($i = 0; $i -le $n * 2; $i++) {
     [void]$canvas.Children.Add($ln)
     if ($major) {
         $p = Get-Point $deg ($R - 31)
-        [void](Add-Text $canvas $Labels[$i / 2] $p.X ($p.Y - 8) 11 '#FFC9D1D9')
+        $tickLabels += Add-Text $canvas '' $p.X ($p.Y - 8) 11 '#FFC9D1D9'
     }
 }
 
-[void](Add-Text $canvas 'TOKENS / MIN' $C ($C - 48) 9 '#FF8B949E')
+$txtCaption = Add-Text $canvas '' $C ($C - 48) 9 '#FF8B949E'
+# Skala in Tausend (x10^3) oder Millionen (x10^6) Tokens pro Minute
+function Set-Unit([int]$e) {
+    if ($e -ne 3) { $e = 6 }
+    $state.Exp = $e
+    for ($k = 0; $k -lt $tickLabels.Count; $k++) {
+        $tickLabels[$k].Text = ($Scale[$k] / [math]::Pow(10, $e)).ToString('0.###', $inv)
+    }
+    $txtCaption.Text = 'TOKENS / MIN  ×10' + $(if ($e -eq 6) { '⁶' } else { '³' })
+}
+Set-Unit 6
 $txtRate = Add-Text $canvas '...' $C ($C + 26) 24 '#FFFFFFFF' 'Bold'
 $txtToday = Add-Text $canvas '' $C ($C + 58) 11 '#FFC9D1D9'
 $txtRecord = Add-Text $canvas '' $C ($C + 74) 10 '#FFFF6B35'
@@ -311,7 +321,7 @@ function Update-Values {
     if (-not [TokenMeter]::Ready) { $txtToday.Text = 'lese Protokolle ...'; return }
     $r = [TokenMeter]::Read()
     $state.Target = Get-Angle (Get-Fraction $r[0])
-    $txtRate.Text = Format-Tokens $r[0]
+    $txtRate.Text = ($r[0] / [math]::Pow(10, $state.Exp)).ToString($(if ($state.Exp -eq 6) { '0.000' } else { '0.0' }), $inv)
     $txtToday.Text = 'heute ' + (Format-Tokens $r[1]) + '  ·  out ' + (Format-Tokens $r[3])
     if ($r[0] -gt $state.Record) { $state.Record = $r[0] }
     if ($state.Record -gt 0) {
@@ -345,6 +355,7 @@ if (Test-Path $cfgFile) {
         $win.Left = $cfg.Left; $win.Top = $cfg.Top
         $zoom.ScaleX = $cfg.Zoom; $zoom.ScaleY = $cfg.Zoom
         $win.Opacity = $cfg.Opacity
+        if ($cfg.Exp) { Set-Unit $cfg.Exp }
     } catch { }
 }
 
@@ -360,13 +371,18 @@ foreach ($o in 100, 75, 50) {
     $mi.Add_Click({ param($s, $e) $win.Opacity = $s.Tag })
     [void]$menu.Items.Add($mi)
 }
+foreach ($e in 6, 3) {
+    $mi = [System.Windows.Controls.MenuItem]::new(); $mi.Header = 'Skala ×10' + $(if ($e -eq 6) { '⁶' } else { '³' }); $mi.Tag = $e
+    $mi.Add_Click({ param($s, $e) Set-Unit $s.Tag })
+    [void]$menu.Items.Add($mi)
+}
 $quit = [System.Windows.Controls.MenuItem]::new(); $quit.Header = 'Beenden'
 $quit.Add_Click({ $win.Close() })
 [void]$menu.Items.Add($quit)
 $win.ContextMenu = $menu
 $win.Add_Closing({
     Save-State
-    @{ Left = $win.Left; Top = $win.Top; Zoom = $zoom.ScaleX; Opacity = $win.Opacity } | ConvertTo-Json | Set-Content $cfgFile
+    @{ Left = $win.Left; Top = $win.Top; Zoom = $zoom.ScaleX; Opacity = $win.Opacity; Exp = $state.Exp } | ConvertTo-Json | Set-Content $cfgFile
 })
 
 $poll = [System.Windows.Threading.DispatcherTimer]::new()

@@ -2,7 +2,7 @@
 
 Ein Tacho als Bildschirm-Overlay für Windows, das den aktuellen Tokenverbrauch von Claude Code anzeigt.
 
-Der Zeiger zeigt die Tokens pro Minute der letzten 60 Sekunden (Input, Output und Cache-Schreiben) auf einer Skala bis 10 M. Darunter stehen die Tagessumme und der Output-Anteil.
+Der Zeiger zeigt die Tokens pro Minute der letzten 60 Sekunden (Input, Output und Cache-Schreiben) auf einer Skala ×10⁶ (bis 10 Millionen). Per Rechtsklick lässt sie sich auf ×10³ umstellen. Darunter stehen die Tagessumme und der Output-Anteil.
 
 - **Kilometerzähler:** die insgesamt verbrauchten Tokens. Der Stand wird in `tacho.state.json` gespeichert und bleibt erhalten, auch wenn Claude Code alte Protokolle löscht.
 - **Rekord:** der höchste bisher erreichte Wert in Tokens pro Minute, als Text und als orange Marke am Skalenrand. Gemessen wird nur, während das Tacho läuft.
