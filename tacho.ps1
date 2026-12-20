@@ -1,8 +1,9 @@
-# Claude-Code-Token-Tacho: immer sichtbares Overlay.
+# Token-Tacho fuer Claude Code und Codex (ChatGPT): immer sichtbares Overlay.
 # Start:  pwsh -WindowStyle Hidden -File tacho.ps1
 # Ziehen = verschieben, Mausrad = Groesse, Rechtsklick = Menue.
 param(
     [string]$Root = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR 'projects' } else { Join-Path $env:USERPROFILE '.claude\projects' }),
+    [string]$CodexRoot = $(if ($env:CODEX_HOME) { Join-Path $env:CODEX_HOME 'sessions' } else { Join-Path $env:USERPROFILE '.codex\sessions' }),
     [string]$Snapshot,      # nur testen: PNG rendern und beenden
     [switch]$SelfTest       # nur testen: Zaehler ausgeben und beenden
 )
@@ -15,17 +16,20 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
+// Quellen: 0 = Claude Code, 1 = Codex (ChatGPT)
 public static class TokenMeter
 {
+    const int N = 2;
     static readonly object L = new object();
     static readonly Dictionary<string, long[]> seen = new Dictionary<string, long[]>();
     static readonly Dictionary<string, long> offsets = new Dictionary<string, long>();
-    static readonly Queue<KeyValuePair<DateTime, long>> ev = new Queue<KeyValuePair<DateTime, long>>();
-    static long todayWork, todayRead, todayOut, odo;
+    static readonly Dictionary<string, long> lastTotal = new Dictionary<string, long>();
+    static readonly Queue<long[]> ev = new Queue<long[]>();   // { Ticks, Tokens, Quelle }
+    static readonly long[] todayWork = new long[N], todayRead = new long[N], todayOut = new long[N], odo = new long[N];
+    static readonly string[] roots = new string[N];
     static DateTime since = DateTime.MinValue;
     static DateTime day = DateTime.Today;
     static volatile bool ready;
-    static string root;
 
     static readonly Regex rId = new Regex("\"id\":\"(msg_[^\"]+)\"", RegexOptions.Compiled);
     static readonly Regex rTs = new Regex("\"timestamp\":\"([^\"]+)\"", RegexOptions.Compiled);
@@ -33,13 +37,16 @@ public static class TokenMeter
     static readonly Regex rOut = new Regex("\"output_tokens\":(\\d+)", RegexOptions.Compiled);
     static readonly Regex rCw = new Regex("\"cache_creation_input_tokens\":(\\d+)", RegexOptions.Compiled);
     static readonly Regex rCr = new Regex("\"cache_read_input_tokens\":(\\d+)", RegexOptions.Compiled);
+    static readonly Regex rCached = new Regex("\"cached_input_tokens\":(\\d+)", RegexOptions.Compiled);
+    static readonly Regex rTotal = new Regex("\"total_tokens\":(\\d+)", RegexOptions.Compiled);
 
     public static bool Ready { get { return ready; } }
 
-    // odoBase: bisheriger Kilometerstand, sinceUtc: bis wann er schon gezaehlt ist
-    public static void Start(string projectsRoot, long odoBase, DateTime sinceUtc)
+    // odoBase: bisherige Kilometerstaende je Quelle, sinceUtc: bis wann sie schon gezaehlt sind
+    public static void Start(string claudeRoot, string codexRoot, long odoClaude, long odoCodex, DateTime sinceUtc)
     {
-        root = projectsRoot; odo = odoBase; since = sinceUtc;
+        roots[0] = claudeRoot; roots[1] = codexRoot;
+        odo[0] = odoClaude; odo[1] = odoCodex; since = sinceUtc;
         var t = new Thread(Loop);
         t.IsBackground = true;
         t.Start();
@@ -55,16 +62,25 @@ public static class TokenMeter
         }
     }
 
+    public static bool Has(int src) { return Directory.Exists(roots[src]); }
+    public static long Odo(int src) { lock (L) { return odo[src]; } }
+
+    // mask: Bit 0 = Claude Code, Bit 1 = Codex
     // [0] Tokens/min (letzte 60 s, ohne Cache-Lesen)  [1] heute ohne Cache-Lesen  [2] heute Cache-Lesen  [3] heute Output  [4] Kilometerstand
-    public static long[] Read()
+    public static long[] Read(int mask)
     {
         lock (L)
         {
-            var cut = DateTime.UtcNow.AddSeconds(-60);
-            while (ev.Count > 0 && ev.Peek().Key < cut) ev.Dequeue();
-            long r = 0;
-            foreach (var e in ev) r += e.Value;
-            return new long[] { r, todayWork, todayRead, todayOut, odo };
+            long cut = DateTime.UtcNow.AddSeconds(-60).Ticks;
+            while (ev.Count > 0 && ev.Peek()[0] < cut) ev.Dequeue();
+            var r = new long[5];
+            foreach (var e in ev) if ((mask & (1 << (int)e[2])) != 0) r[0] += e[1];
+            for (int i = 0; i < N; i++)
+            {
+                if ((mask & (1 << i)) == 0) continue;
+                r[1] += todayWork[i]; r[2] += todayRead[i]; r[3] += todayOut[i]; r[4] += odo[i];
+            }
+            return r;
         }
     }
 
@@ -72,30 +88,37 @@ public static class TokenMeter
     {
         if (DateTime.Today != day)
         {
-            lock (L) { day = DateTime.Today; todayWork = todayRead = todayOut = 0; seen.Clear(); }
-        }
-        if (!Directory.Exists(root)) return;
-        foreach (var f in Directory.EnumerateFiles(root, "*.jsonl", SearchOption.AllDirectories))
-        {
-            try
+            lock (L)
             {
-                var fi = new FileInfo(f);
-                long off;
-                if (!offsets.TryGetValue(f, out off))
-                {
-                    // Dateien ueberspringen, die weder heute noch seit dem letzten Kilometerstand angefasst wurden
-                    var cutoff = day.ToUniversalTime() < since ? day.ToUniversalTime() : since;
-                    off = fi.LastWriteTimeUtc < cutoff ? fi.Length : 0;
-                    offsets[f] = off;
-                }
-                if (fi.Length < off) { off = 0; offsets[f] = 0; }
-                if (fi.Length > off) offsets[f] = ReadFrom(f, off);
+                day = DateTime.Today; seen.Clear();
+                Array.Clear(todayWork, 0, N); Array.Clear(todayRead, 0, N); Array.Clear(todayOut, 0, N);
             }
-            catch { }
+        }
+        for (int src = 0; src < N; src++)
+        {
+            if (!Directory.Exists(roots[src])) continue;
+            foreach (var f in Directory.EnumerateFiles(roots[src], "*.jsonl", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    var fi = new FileInfo(f);
+                    long off;
+                    if (!offsets.TryGetValue(f, out off))
+                    {
+                        // Dateien ueberspringen, die weder heute noch seit dem letzten Kilometerstand angefasst wurden
+                        var cutoff = day.ToUniversalTime() < since ? day.ToUniversalTime() : since;
+                        off = fi.LastWriteTimeUtc < cutoff ? fi.Length : 0;
+                        offsets[f] = off;
+                    }
+                    if (fi.Length < off) { off = 0; offsets[f] = 0; }
+                    if (fi.Length > off) offsets[f] = ReadFrom(f, off, src);
+                }
+                catch { }
+            }
         }
     }
 
-    static long ReadFrom(string path, long off)
+    static long ReadFrom(string path, long off, int src)
     {
         using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
         {
@@ -112,7 +135,10 @@ public static class TokenMeter
                 var text = Encoding.UTF8.GetString(carry.GetBuffer(), 0, (int)carry.Length);
                 carry.SetLength(0);
                 carry.Write(buf, last + 1, n - last - 1);
-                foreach (var line in text.Split('\n')) Line(line);
+                foreach (var line in text.Split('\n'))
+                {
+                    if (src == 0) ClaudeLine(line); else CodexLine(line, path);
+                }
             }
         }
         return off;
@@ -124,16 +150,33 @@ public static class TokenMeter
         return m.Success ? long.Parse(m.Groups[1].Value) : 0;
     }
 
-    static void Line(string s)
+    static bool Stamp(string s, out bool isToday, out bool isNew)
+    {
+        isToday = isNew = false;
+        var mt = rTs.Match(s);
+        DateTime ts;
+        if (!mt.Success || !DateTime.TryParse(mt.Groups[1].Value, null, System.Globalization.DateTimeStyles.RoundtripKind, out ts)) return false;
+        isToday = ts.ToLocalTime() >= day; isNew = ts.ToUniversalTime() > since;
+        return true;
+    }
+
+    // muss unter lock (L) laufen
+    static void Add(int src, long dW, long dR, long dO, bool isToday, bool isNew)
+    {
+        if (isToday) { todayWork[src] += dW; todayRead[src] += dR; todayOut[src] += dO; }
+        if (isNew) odo[src] += dW;
+        if (ready && dW > 0) ev.Enqueue(new long[] { DateTime.UtcNow.Ticks, dW, src });
+    }
+
+    // Claude Code: ~/.claude/projects/**/*.jsonl, Zeilen vom Typ "assistant" mit message.usage
+    static void ClaudeLine(string s)
     {
         int u = s.IndexOf("\"usage\":{", StringComparison.Ordinal);
         if (u < 0 || s.IndexOf("\"type\":\"assistant\"", StringComparison.Ordinal) < 0) return;
         var mi = rId.Match(s);
         if (!mi.Success) return;
-        var mt = rTs.Match(s);
-        DateTime ts;
-        if (!mt.Success || !DateTime.TryParse(mt.Groups[1].Value, null, System.Globalization.DateTimeStyles.RoundtripKind, out ts)) return;
-        bool isToday = ts.ToLocalTime() >= day, isNew = ts.ToUniversalTime() > since;
+        bool isToday, isNew;
+        if (!Stamp(s, out isToday, out isNew)) return;
 
         long o = Num(rOut, s, u), cr = Num(rCr, s, u);
         long work = Num(rIn, s, u) + Num(rCw, s, u) + o;
@@ -144,36 +187,59 @@ public static class TokenMeter
             // Ein Request steht mehrfach im Protokoll: nur den Zuwachs zaehlen
             long dW = Math.Max(0, work - old[0]), dR = Math.Max(0, cr - old[1]), dO = Math.Max(0, o - old[2]);
             seen[mi.Groups[1].Value] = new long[] { old[0] + dW, old[1] + dR, old[2] + dO };
-            if (isToday) { todayWork += dW; todayRead += dR; todayOut += dO; }
-            if (isNew) odo += dW;
-            if (ready && dW > 0) ev.Enqueue(new KeyValuePair<DateTime, long>(DateTime.UtcNow, dW));
+            Add(0, dW, dR, dO, isToday, isNew);
         }
+    }
+
+    // Codex: ~/.codex/sessions/**/rollout-*.jsonl, event_msg mit payload.type "token_count".
+    // last_token_usage ist der Verbrauch der letzten Anfrage; input_tokens enthaelt die gecachten Tokens.
+    static void CodexLine(string s, string path)
+    {
+        if (s.IndexOf("\"token_count\"", StringComparison.Ordinal) < 0) return;
+        int u = s.IndexOf("\"last_token_usage\":{", StringComparison.Ordinal);
+        if (u < 0) return;
+        bool isToday, isNew;
+        if (!Stamp(s, out isToday, out isNew)) return;
+
+        // Codex schreibt dasselbe Ereignis manchmal doppelt: gleicher Gesamtstand = schon gezaehlt
+        int t = s.IndexOf("\"total_token_usage\":{", StringComparison.Ordinal);
+        if (t >= 0)
+        {
+            long total = Num(rTotal, s, t), prev;
+            if (lastTotal.TryGetValue(path, out prev) && prev == total) return;
+            lastTotal[path] = total;
+        }
+        long cached = Num(rCached, s, u), o = Num(rOut, s, u);
+        long work = Math.Max(0, Num(rIn, s, u) - cached) + o;
+        lock (L) { Add(1, work, cached, o, isToday, isNew); }
     }
 }
 '@
 
 # Kilometerstand und Rekord ueberdauern Neustarts (die Protokolle selbst werden irgendwann geloescht)
 $stateFile = Join-Path $PSScriptRoot 'tacho.state.json'
-$state = @{ Target = -120.0; Record = 0L; Exp = 6 }
-$odoBase = 0L; $since = [datetime]::MinValue
+$state = @{ Target = -120.0; Record = 0L; Exp = 6; Src = 3 }   # Src: 1 = Claude Code, 2 = Codex, 3 = alle
+$odoClaude = 0L; $odoCodex = 0L; $since = [datetime]::MinValue
 if (Test-Path $stateFile) {
     try {
         $st = Get-Content $stateFile -Raw | ConvertFrom-Json
-        $odoBase = [long]$st.Odo; $state.Record = [long]$st.Record
+        $odoClaude = [long]$(if ($null -ne $st.OdoClaude) { $st.OdoClaude } else { $st.Odo }); $odoCodex = [long]$st.OdoCodex
+        $state.Record = [long]$st.Record
         $since = ([datetime]$st.Since).ToUniversalTime()
     } catch { }
 }
-[TokenMeter]::Start($Root, $odoBase, $since)
+[TokenMeter]::Start($Root, $CodexRoot, $odoClaude, $odoCodex, $since)
 function Save-State {
     if (-not [TokenMeter]::Ready) { return }
-    $r = [TokenMeter]::Read()
-    @{ Odo = $r[4]; Record = $state.Record; Since = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json | Set-Content $stateFile
+    @{ OdoClaude = [TokenMeter]::Odo(0); OdoCodex = [TokenMeter]::Odo(1); Record = $state.Record; Since = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json | Set-Content $stateFile
 }
 
 if ($SelfTest) {
     while (-not [TokenMeter]::Ready) { Start-Sleep -Milliseconds 200 }
-    $r = [TokenMeter]::Read()
-    "rate/min=$($r[0]) heute=$($r[1]) cacheRead=$($r[2]) output=$($r[3]) gesamt=$($r[4]) rekord=$($state.Record)"
+    foreach ($m in 1, 2) {
+        $r = [TokenMeter]::Read($m)
+        "$(if ($m -eq 1) { 'claude' } else { 'codex ' }) vorhanden=$([TokenMeter]::Has($m - 1)) rate/min=$($r[0]) heute=$($r[1]) cacheRead=$($r[2]) output=$($r[3]) gesamt=$($r[4])"
+    }
     return
 }
 
@@ -278,7 +344,16 @@ function Set-Unit([int]$e) {
     for ($k = 0; $k -lt $tickLabels.Count; $k++) {
         $tickLabels[$k].Text = ($Scale[$k] / [math]::Pow(10, $e)).ToString('0.###', $inv)
     }
-    $txtCaption.Text = 'TOKENS / MIN  ×10' + $(if ($e -eq 6) { '⁶' } else { '³' })
+    Update-Caption
+}
+function Update-Caption {
+    $name = switch ($state.Src) { 1 { 'CLAUDE CODE' } 2 { 'CODEX' } default { 'ALLE' } }
+    $txtCaption.Text = $name + ' · TOK/MIN ×10' + $(if ($state.Exp -eq 6) { '⁶' } else { '³' })
+}
+function Set-Source([int]$m) {
+    if ($m -lt 1 -or $m -gt 3) { $m = 3 }
+    $state.Src = $m
+    Update-Caption
 }
 Set-Unit 6
 $txtRate = Add-Text $canvas '...' $C ($C + 26) 24 '#FFFFFFFF' 'Bold'
@@ -319,7 +394,7 @@ $hub.Width = 16; $hub.Height = 16; $hub.Fill = New-Brush '#FFC9D1D9'
 
 function Update-Values {
     if (-not [TokenMeter]::Ready) { $txtToday.Text = 'lese Protokolle ...'; return }
-    $r = [TokenMeter]::Read()
+    $r = [TokenMeter]::Read($state.Src)
     $state.Target = Get-Angle (Get-Fraction $r[0])
     $txtRate.Text = ($r[0] / [math]::Pow(10, $state.Exp)).ToString($(if ($state.Exp -eq 6) { '0.000' } else { '0.0' }), $inv)
     $txtToday.Text = 'heute ' + (Format-Tokens $r[1]) + '  ·  out ' + (Format-Tokens $r[3])
@@ -356,6 +431,7 @@ if (Test-Path $cfgFile) {
         $zoom.ScaleX = $cfg.Zoom; $zoom.ScaleY = $cfg.Zoom
         $win.Opacity = $cfg.Opacity
         if ($cfg.Exp) { Set-Unit $cfg.Exp }
+        if ($cfg.Src) { Set-Source $cfg.Src }
     } catch { }
 }
 
@@ -376,13 +452,18 @@ foreach ($e in 6, 3) {
     $mi.Add_Click({ param($s, $e) Set-Unit $s.Tag })
     [void]$menu.Items.Add($mi)
 }
+foreach ($m in @(3, 'Quelle: alle'), @(1, 'Quelle: Claude Code'), @(2, 'Quelle: Codex (ChatGPT)')) {
+    $mi = [System.Windows.Controls.MenuItem]::new(); $mi.Header = $m[1]; $mi.Tag = $m[0]
+    $mi.Add_Click({ param($s, $e) Set-Source $s.Tag })
+    [void]$menu.Items.Add($mi)
+}
 $quit = [System.Windows.Controls.MenuItem]::new(); $quit.Header = 'Beenden'
 $quit.Add_Click({ $win.Close() })
 [void]$menu.Items.Add($quit)
 $win.ContextMenu = $menu
 $win.Add_Closing({
     Save-State
-    @{ Left = $win.Left; Top = $win.Top; Zoom = $zoom.ScaleX; Opacity = $win.Opacity; Exp = $state.Exp } | ConvertTo-Json | Set-Content $cfgFile
+    @{ Left = $win.Left; Top = $win.Top; Zoom = $zoom.ScaleX; Opacity = $win.Opacity; Exp = $state.Exp; Src = $state.Src } | ConvertTo-Json | Set-Content $cfgFile
 })
 
 $poll = [System.Windows.Threading.DispatcherTimer]::new()
