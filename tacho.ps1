@@ -21,7 +21,8 @@ public static class TokenMeter
     static readonly Dictionary<string, long[]> seen = new Dictionary<string, long[]>();
     static readonly Dictionary<string, long> offsets = new Dictionary<string, long>();
     static readonly Queue<KeyValuePair<DateTime, long>> ev = new Queue<KeyValuePair<DateTime, long>>();
-    static long todayWork, todayRead, todayOut;
+    static long todayWork, todayRead, todayOut, odo;
+    static DateTime since = DateTime.MinValue;
     static DateTime day = DateTime.Today;
     static volatile bool ready;
     static string root;
@@ -35,9 +36,10 @@ public static class TokenMeter
 
     public static bool Ready { get { return ready; } }
 
-    public static void Start(string projectsRoot)
+    // odoBase: bisheriger Kilometerstand, sinceUtc: bis wann er schon gezaehlt ist
+    public static void Start(string projectsRoot, long odoBase, DateTime sinceUtc)
     {
-        root = projectsRoot;
+        root = projectsRoot; odo = odoBase; since = sinceUtc;
         var t = new Thread(Loop);
         t.IsBackground = true;
         t.Start();
@@ -53,7 +55,7 @@ public static class TokenMeter
         }
     }
 
-    // [0] Tokens/min (letzte 60 s, ohne Cache-Lesen)  [1] heute ohne Cache-Lesen  [2] heute Cache-Lesen  [3] heute Output
+    // [0] Tokens/min (letzte 60 s, ohne Cache-Lesen)  [1] heute ohne Cache-Lesen  [2] heute Cache-Lesen  [3] heute Output  [4] Kilometerstand
     public static long[] Read()
     {
         lock (L)
@@ -62,7 +64,7 @@ public static class TokenMeter
             while (ev.Count > 0 && ev.Peek().Key < cut) ev.Dequeue();
             long r = 0;
             foreach (var e in ev) r += e.Value;
-            return new long[] { r, todayWork, todayRead, todayOut };
+            return new long[] { r, todayWork, todayRead, todayOut, odo };
         }
     }
 
@@ -81,8 +83,9 @@ public static class TokenMeter
                 long off;
                 if (!offsets.TryGetValue(f, out off))
                 {
-                    // Dateien, die heute nicht angefasst wurden, ueberspringen
-                    off = fi.LastWriteTime < day ? fi.Length : 0;
+                    // Dateien ueberspringen, die weder heute noch seit dem letzten Kilometerstand angefasst wurden
+                    var cutoff = day.ToUniversalTime() < since ? day.ToUniversalTime() : since;
+                    off = fi.LastWriteTimeUtc < cutoff ? fi.Length : 0;
                     offsets[f] = off;
                 }
                 if (fi.Length < off) { off = 0; offsets[f] = 0; }
@@ -130,7 +133,7 @@ public static class TokenMeter
         var mt = rTs.Match(s);
         DateTime ts;
         if (!mt.Success || !DateTime.TryParse(mt.Groups[1].Value, null, System.Globalization.DateTimeStyles.RoundtripKind, out ts)) return;
-        if (ts.ToLocalTime() < day) return;
+        bool isToday = ts.ToLocalTime() >= day, isNew = ts.ToUniversalTime() > since;
 
         long o = Num(rOut, s, u), cr = Num(rCr, s, u);
         long work = Num(rIn, s, u) + Num(rCw, s, u) + o;
@@ -141,19 +144,36 @@ public static class TokenMeter
             // Ein Request steht mehrfach im Protokoll: nur den Zuwachs zaehlen
             long dW = Math.Max(0, work - old[0]), dR = Math.Max(0, cr - old[1]), dO = Math.Max(0, o - old[2]);
             seen[mi.Groups[1].Value] = new long[] { old[0] + dW, old[1] + dR, old[2] + dO };
-            todayWork += dW; todayRead += dR; todayOut += dO;
+            if (isToday) { todayWork += dW; todayRead += dR; todayOut += dO; }
+            if (isNew) odo += dW;
             if (ready && dW > 0) ev.Enqueue(new KeyValuePair<DateTime, long>(DateTime.UtcNow, dW));
         }
     }
 }
 '@
 
-[TokenMeter]::Start($Root)
+# Kilometerstand und Rekord ueberdauern Neustarts (die Protokolle selbst werden irgendwann geloescht)
+$stateFile = Join-Path $PSScriptRoot 'tacho.state.json'
+$state = @{ Target = -120.0; Record = 0L }
+$odoBase = 0L; $since = [datetime]::MinValue
+if (Test-Path $stateFile) {
+    try {
+        $st = Get-Content $stateFile -Raw | ConvertFrom-Json
+        $odoBase = [long]$st.Odo; $state.Record = [long]$st.Record
+        $since = ([datetime]$st.Since).ToUniversalTime()
+    } catch { }
+}
+[TokenMeter]::Start($Root, $odoBase, $since)
+function Save-State {
+    if (-not [TokenMeter]::Ready) { return }
+    $r = [TokenMeter]::Read()
+    @{ Odo = $r[4]; Record = $state.Record; Since = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json | Set-Content $stateFile
+}
 
 if ($SelfTest) {
     while (-not [TokenMeter]::Ready) { Start-Sleep -Milliseconds 200 }
     $r = [TokenMeter]::Read()
-    "rate/min=$($r[0]) heute=$($r[1]) cacheRead=$($r[2]) output=$($r[3])"
+    "rate/min=$($r[0]) heute=$($r[1]) cacheRead=$($r[2]) output=$($r[3]) gesamt=$($r[4]) rekord=$($state.Record)"
     return
 }
 
@@ -253,7 +273,26 @@ for ($i = 0; $i -le $n * 2; $i++) {
 [void](Add-Text $canvas 'TOKENS / MIN' $C ($C - 48) 9 '#FF8B949E')
 $txtRate = Add-Text $canvas '...' $C ($C + 26) 24 '#FFFFFFFF' 'Bold'
 $txtToday = Add-Text $canvas '' $C ($C + 58) 11 '#FFC9D1D9'
-$txtCache = Add-Text $canvas '' $C ($C + 74) 10 '#FF8B949E'
+$txtRecord = Add-Text $canvas '' $C ($C + 74) 10 '#FFFF6B35'
+
+# Kilometerzaehler
+$odoBox = [System.Windows.Controls.Border]::new()
+$odoBox.Background = New-Brush '#FF05070A'; $odoBox.BorderBrush = New-Brush '#FF3A424C'; $odoBox.BorderThickness = 1
+$odoBox.CornerRadius = 3; $odoBox.Width = 112; $odoBox.Height = 18
+[System.Windows.Controls.Canvas]::SetLeft($odoBox, $C - 56); [System.Windows.Controls.Canvas]::SetTop($odoBox, $C - 34)
+$txtOdo = [System.Windows.Controls.TextBlock]::new()
+$txtOdo.FontFamily = 'Consolas'; $txtOdo.FontSize = 12; $txtOdo.Foreground = New-Brush '#FFE6EDF3'
+$txtOdo.HorizontalAlignment = 'Center'; $txtOdo.VerticalAlignment = 'Center'
+$odoBox.Child = $txtOdo
+[void]$canvas.Children.Add($odoBox)
+
+# Rekordmarke am Skalenrand
+$mark = [System.Windows.Shapes.Line]::new()
+$mark.X1 = $C; $mark.X2 = $C; $mark.Y1 = $C - $R - 3; $mark.Y2 = $C - $R + 9
+$mark.Stroke = New-Brush '#FFFF6B35'; $mark.StrokeThickness = 3
+$markRot = [System.Windows.Media.RotateTransform]::new(-120, $C, $C)
+$mark.RenderTransform = $markRot; $mark.Visibility = 'Hidden'
+[void]$canvas.Children.Add($mark)
 
 $needle = [System.Windows.Shapes.Polygon]::new()
 foreach ($pt in @(@(($C - 4), $C), @($C, ($C - $R + 20)), @(($C + 4), $C), @($C, ($C + 16)))) {
@@ -268,14 +307,19 @@ $hub.Width = 16; $hub.Height = 16; $hub.Fill = New-Brush '#FFC9D1D9'
 [System.Windows.Controls.Canvas]::SetLeft($hub, $C - 8); [System.Windows.Controls.Canvas]::SetTop($hub, $C - 8)
 [void]$canvas.Children.Add($hub)
 
-$state = @{ Target = -120.0 }
 function Update-Values {
     if (-not [TokenMeter]::Ready) { $txtToday.Text = 'lese Protokolle ...'; return }
     $r = [TokenMeter]::Read()
     $state.Target = Get-Angle (Get-Fraction $r[0])
     $txtRate.Text = Format-Tokens $r[0]
     $txtToday.Text = 'heute ' + (Format-Tokens $r[1]) + '  ·  out ' + (Format-Tokens $r[3])
-    $txtCache.Text = 'Cache-Lesen ' + (Format-Tokens $r[2])
+    if ($r[0] -gt $state.Record) { $state.Record = $r[0] }
+    if ($state.Record -gt 0) {
+        $txtRecord.Text = 'Rekord ' + (Format-Tokens $state.Record) + '/min'
+        $markRot.Angle = Get-Angle (Get-Fraction $state.Record); $mark.Visibility = 'Visible'
+    }
+    $txtOdo.Text = $r[4].ToString('N0', $inv).Replace(',', ' ')
+    $face.ToolTip = 'Cache-Lesen heute: ' + (Format-Tokens $r[2])
 }
 
 if ($Snapshot) {
@@ -321,6 +365,7 @@ $quit.Add_Click({ $win.Close() })
 [void]$menu.Items.Add($quit)
 $win.ContextMenu = $menu
 $win.Add_Closing({
+    Save-State
     @{ Left = $win.Left; Top = $win.Top; Zoom = $zoom.ScaleX; Opacity = $win.Opacity } | ConvertTo-Json | Set-Content $cfgFile
 })
 
@@ -328,6 +373,10 @@ $poll = [System.Windows.Threading.DispatcherTimer]::new()
 $poll.Interval = [timespan]::FromMilliseconds(500)
 $poll.Add_Tick({ Update-Values })
 $poll.Start()
+$saver = [System.Windows.Threading.DispatcherTimer]::new()
+$saver.Interval = [timespan]::FromSeconds(30)
+$saver.Add_Tick({ Save-State })
+$saver.Start()
 $anim = [System.Windows.Threading.DispatcherTimer]::new()
 $anim.Interval = [timespan]::FromMilliseconds(33)
 $anim.Add_Tick({ $rot.Angle += ($state.Target - $rot.Angle) * 0.12 })
